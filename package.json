@@ -1,1 +1,19 @@
-{ "name": "token-radar", "version": "1.0.0", "type": "module", "scripts": { "start": "node server.js" }, "engines": { "node": ">=18" } }
+{
+  "name": "token-radar",
+  "version": "2.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "node --check server.js && node --check watchdog.js && node --check trading.js && node --check tools/watchctl.js && node --check tools/backup.js && node --check tools/digest.js",
+    "start": "node server.js",
+    "watch": "node watchdog.js",
+    "status": "node tools/watchctl.js status",
+    "restart": "node tools/watchctl.js restart",
+    "stop": "node tools/watchctl.js stop",
+    "heal": "node tools/watchctl.js heal",
+    "backup": "node tools/backup.js",
+    "digest": "node tools/digest.js",
+    "digest:tg": "node tools/digest.js --telegram",
+    "trades": "node -e \"fetch('http://127.0.0.1:3000/api/trades').then(r=>r.json()).then(console.log)\""
+  },
+  "engines": { "node": ">=18" }
+}

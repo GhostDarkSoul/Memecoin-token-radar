@@ -1,0 +1,9 @@
+settings.json
+signals.json
+trades.json
+*.tmp
+logs/
+backups/
+node_modules/
+.env
+.DS_Store

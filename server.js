@@ -1,22 +1,39 @@
-// Token Radar v2: DexScreener (Solana + BNB) + анализ держателей + журнал сигналов + Telegram. Node 18+, без зависимостей.
+// Token Radar v2.1: DexScreener (Solana + BNB) + держатели + журнал сигналов + Telegram + самовосстановление. Node 18+, без зависимостей.
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createTrading } from './trading.js';
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
-const SFILE = path.join(dir, 'settings.json'), JFILE = path.join(dir, 'signals.json');
+const SFILE = path.join(dir, 'settings.json'), JFILE = path.join(dir, 'signals.json'), TFILE = path.join(dir, 'trades.json');
+const VERSION = '2.1', BOOT = Date.now();
 const DEFAULTS = {
   solana: true, bsc: true,
   minMcap: 5000, maxMcap: 100000, minLiquidity: 3000, maxAgeHours: 72,
   minH1Change: 10, minBuySell: 1.1, maxTop10: 45, minHolders: 50, minScore: 60,
   scanSeconds: 60, solanaRpc: 'https://api.mainnet-beta.solana.com', tgToken: '', tgChat: '',
+  tgStatus: false, autoDigest: false, digestHour: 9, journalDays: 14,
+  tradeEnabled: false, tradeCapital: 10, tradePositionPct: 100, tradeMaxPositions: 1,
+  tradeTakeProfit: 10, tradeStopLoss: 8, tradeFeePct: 0.5, tradeMinScore: 80,
+  tradeCooldownMin: 30, tradeMaxHoldHours: 6, tradeNotify: true,
 };
 let cfg = { ...DEFAULTS, ...(fs.existsSync(SFILE) ? JSON.parse(fs.readFileSync(SFILE, 'utf8')) : {}) };
 let journal = fs.existsSync(JFILE) ? JSON.parse(fs.readFileSync(JFILE, 'utf8')) : [];
-const saveJ = () => fs.writeFileSync(JFILE, JSON.stringify(journal));
+const writeJson = (file, data, pretty = false) => {
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, pretty ? 2 : 0));
+  fs.renameSync(tmp, file); // атомарная замена: не повредим файл при падении
+};
+const saveJ = () => {
+  const cut = Date.now() - Math.max(1, +cfg.journalDays || 14) * 36e5;
+  journal = journal.filter((j) => (j.t || 0) > cut);
+  writeJson(JFILE, journal);
+};
 const state = { tokens: new Map(), lastScan: null, scanning: false, error: null };
 const holderCache = new Map();
+const trading = createTrading({ file: TFILE, getCfg: () => cfg, save: (rows) => writeJson(TFILE, rows), notify: (text) => tgSend(text) });
+let shuttingDown = false, loopTimer = null, digestTimer = null, scanMs = 0, errorStreak = 0, lastDigestDay = null;
 
 const API = 'https://api.dexscreener.com';
 const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
@@ -144,6 +161,7 @@ async function trackJournal() {
       j.last = mc; j.max = Math.max(j.max, mc); j.min = Math.min(j.min, mc);
       if (!j.t2 && mc >= j.entry * 2) j.t2 = Date.now();
       if (!j.t4 && mc >= j.entry * 4) j.t4 = Date.now();
+      trading.onPrice(chain, p.baseToken.address, mc);
     }
   }
   saveJ();
@@ -155,14 +173,36 @@ function stats() {
     rug: pc(done.filter((j) => j.last < j.entry * 0.3).length), medianMax: mult.length ? +mult[Math.floor(n / 2)].toFixed(2) : 0 };
 }
 
+// ---------- Telegram: сигналы, статус, ежедневный дайджест ----------
+async function tgSend(text) {
+  if (!cfg.tgToken || !cfg.tgChat) return false;
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${cfg.tgToken}/sendMessage`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ chat_id: cfg.tgChat, text, disable_web_page_preview: true }),
+    });
+    return r.ok;
+  } catch { return false; }
+}
 async function tg(t) {
-  if (!cfg.tgToken || !cfg.tgChat) return;
   const text = `🚨 ${t.symbol} (${t.chain === 'bsc' ? 'BNB' : 'SOL'}) сигнал ${t.signal}\nСкор ${t.score} · MCap $${Math.round(t.mcap)} · 1ч ${t.h1}%\nTop10 ${t.top10?.toFixed(0) ?? '—'}% · риски: ${t.flags.join(', ') || 'нет'}\n${t.url}`;
-  try { await fetch(`https://api.telegram.org/bot${cfg.tgToken}/sendMessage`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ chat_id: cfg.tgChat, text, disable_web_page_preview: true }) }); } catch {}
+  return tgSend(text);
+}
+async function maybeDigest() {
+  if (!cfg.autoDigest || shuttingDown) return;
+  const d = new Date(), day = d.toISOString().slice(0, 10);
+  const hour = Math.max(0, Math.min(23, Math.trunc(+cfg.digestHour || 0)));
+  if (d.getHours() !== hour || lastDigestDay === day) return;
+  lastDigestDay = day;
+  const s = stats(), top = [...state.tokens.values()].sort((a, b) => b.score - a.score).slice(0, 3);
+  const text = `📊 Token Radar ${day}\nСигналов: ${s.total} · оценено: ${s.evaluated}\n2x: ${s.hit2}% · 4x: ${s.hit4}% · rug: ${s.rug}% · медиана max: ${s.medianMax}x\nЛучший скор: ${top.map((x) => `${x.symbol} ${x.score}`).join(', ') || '—'}`;
+  await tgSend(text);
 }
 
 async function scan() {
-  if (state.scanning) return; state.scanning = true; state.error = null;
+  if (state.scanning || shuttingDown) return;
+  state.scanning = true; state.error = null;
+  const t0 = Date.now();
   try {
     const cand = await candidates();
     for (const chain of chains()) {
@@ -181,31 +221,65 @@ async function scan() {
           firstSeen: prev?.firstSeen || Date.now(), updated: Date.now(),
         };
         state.tokens.set(key, t);
-        if (t.signal && logSignal(t)) tg(t);
+        if (t.signal && logSignal(t)) { tg(t); trading.onSignal(t); }
       }
     }
     for (const [k, t] of state.tokens) if (Date.now() - t.updated > 6 * 36e5) state.tokens.delete(k);
     await trackJournal();
   } catch (e) { state.error = e.message; }
+  scanMs = Date.now() - t0;
+  if (state.error) { errorStreak++; if (errorStreak % 3 === 0) holderCache.clear(); } else errorStreak = 0;
   state.lastScan = Date.now(); state.scanning = false;
+  await maybeDigest();
 }
-(function loop() { scan().finally(() => setTimeout(loop, Math.max(20, cfg.scanSeconds) * 1000)); })();
+function loop() {
+  loopTimer = setTimeout(() => { scan().finally(() => { if (!shuttingDown) loop(); }); }, Math.max(20, +cfg.scanSeconds || 60) * 1000);
+}
+
+function shutdown(sig) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  clearTimeout(loopTimer); clearInterval(digestTimer);
+  console.log(`${new Date().toISOString()} ${sig}: shutdown requested`);
+  if (cfg.tgStatus) tgSend(`🔴 Token Radar остановлен (${sig})`);
+  const done = () => { saveJ(); process.exit(0); };
+  server.close(done);
+  setTimeout(done, 3000).unref();
+}
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 const send = (res, code, body, type = 'application/json') => { res.writeHead(code, { 'content-type': type }); res.end(typeof body === 'string' ? body : JSON.stringify(body)); };
-http.createServer(async (req, res) => {
+const server = http.createServer(async (req, res) => {
+  if (req.url === '/api/health') return send(res, 200, {
+    ok: !shuttingDown && errorStreak < 6,
+    pid: process.pid, version: VERSION, uptimeSec: Math.round((Date.now() - BOOT) / 1000),
+    lastScan: state.lastScan, lastScanMs: scanMs, scanning: state.scanning,
+    error: state.error, errorStreak, tokens: state.tokens.size, journal: journal.length,
+    memoryMb: Math.round(process.memoryUsage().rss / 1048576),
+  });
   if (req.url === '/api/tokens') return send(res, 200, { lastScan: state.lastScan, scanning: state.scanning, error: state.error, tokens: [...state.tokens.values()].sort((a, b) => b.score - a.score) });
   if (req.url === '/api/journal') return send(res, 200, { stats: stats(), entries: [...journal].reverse().slice(0, 200) });
+  if (req.url === '/api/trades') return send(res, 200, trading.snapshot());
+  if (req.url === '/api/trades/reset' && req.method === 'POST') { trading.reset(); return send(res, 200, { ok: true }); }
   if (req.url === '/api/settings' && req.method === 'GET') return send(res, 200, cfg);
   if (req.url === '/api/settings' && req.method === 'POST') {
     let b = ''; for await (const c of req) b += c;
     try {
       const n = JSON.parse(b), next = { ...cfg };
       for (const k of Object.keys(DEFAULTS)) if (k in n && typeof n[k] === typeof DEFAULTS[k]) next[k] = n[k];
-      cfg = next; fs.writeFileSync(SFILE, JSON.stringify(cfg, null, 2)); state.tokens.clear(); scan();
+      cfg = next; writeJson(SFILE, cfg, true); state.tokens.clear(); scan();
       return send(res, 200, cfg);
     } catch { return send(res, 400, { error: 'bad json' }); }
   }
   if (req.url === '/api/scan' && req.method === 'POST') { scan(); return send(res, 200, { ok: true }); }
   if (req.url === '/') return send(res, 200, fs.readFileSync(path.join(dir, 'public/index.html'), 'utf8'), 'text/html; charset=utf-8');
   send(res, 404, { error: 'not found' });
-}).listen(process.env.PORT || 3000, () => console.log('Token Radar: http://localhost:' + (process.env.PORT || 3000)));
+});
+server.listen(process.env.PORT || 3000, () => {
+  console.log(`Token Radar ${VERSION}: http://localhost:${process.env.PORT || 3000} (pid ${process.pid})`);
+  if (cfg.tgStatus) tgSend(`🟢 Token Radar ${VERSION} запущен · PID ${process.pid}`);
+});
+
+scan().finally(() => { if (!shuttingDown) loop(); });
+digestTimer = setInterval(maybeDigest, 5 * 60e3);
